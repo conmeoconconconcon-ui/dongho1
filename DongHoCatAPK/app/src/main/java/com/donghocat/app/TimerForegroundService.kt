@@ -22,7 +22,6 @@ import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import org.json.JSONObject
-import java.io.File
 import java.io.FileInputStream
 import java.util.Locale
 import kotlin.math.ceil
@@ -33,13 +32,6 @@ import kotlin.math.min
 class TimerForegroundService : Service() {
 
     companion object {
-        const val PREFS_NAME = "dong_ho_cat_prefs"
-        const val KEY_MUSIC_NAME = "music_display_name"
-        const val KEY_MUSIC_VOLUME = "music_volume"
-        const val KEY_MUSIC_AUTO_FOLLOW = "music_auto_follow"
-        const val KEY_CHIME_ENABLED = "chime_enabled"
-        const val MUSIC_FILE_NAME = "bg_music_track"
-
         const val CHANNEL_TIMER_ID = "hourglass_timer_channel"
         const val CHANNEL_DONE_ID = "hourglass_done_channel"
         const val NOTIF_TIMER_ID = 1001
@@ -50,15 +42,19 @@ class TimerForegroundService : Service() {
         const val ACTION_RESUME = "com.donghocat.app.ACTION_RESUME"
         const val ACTION_RESET = "com.donghocat.app.ACTION_RESET"
         const val ACTION_STOP = "com.donghocat.app.ACTION_STOP"
+        const val ACTION_CANCEL_TIMER = "com.donghocat.app.ACTION_CANCEL_TIMER"
         const val ACTION_COMPLETE = "com.donghocat.app.ACTION_COMPLETE"
         const val ACTION_UPDATE_META = "com.donghocat.app.ACTION_UPDATE_META"
 
         const val ACTION_MUSIC_RELOAD = "com.donghocat.app.ACTION_MUSIC_RELOAD"
+        const val ACTION_MUSIC_SELECT = "com.donghocat.app.ACTION_MUSIC_SELECT"
+        const val ACTION_MUSIC_NEXT = "com.donghocat.app.ACTION_MUSIC_NEXT"
         const val ACTION_MUSIC_PLAY = "com.donghocat.app.ACTION_MUSIC_PLAY"
         const val ACTION_MUSIC_PAUSE = "com.donghocat.app.ACTION_MUSIC_PAUSE"
-        const val ACTION_MUSIC_CLEAR = "com.donghocat.app.ACTION_MUSIC_CLEAR"
+        const val ACTION_MUSIC_DELETE = "com.donghocat.app.ACTION_MUSIC_DELETE"
         const val ACTION_MUSIC_VOLUME = "com.donghocat.app.ACTION_MUSIC_VOLUME"
         const val ACTION_MUSIC_AUTO_FOLLOW = "com.donghocat.app.ACTION_MUSIC_AUTO_FOLLOW"
+        const val ACTION_MUSIC_LOOP_MODE = "com.donghocat.app.ACTION_MUSIC_LOOP_MODE"
         const val ACTION_SET_CHIME = "com.donghocat.app.ACTION_SET_CHIME"
 
         const val ACTION_STATE_CHANGED = "com.donghocat.app.ACTION_STATE_CHANGED"
@@ -70,7 +66,11 @@ class TimerForegroundService : Service() {
         const val EXTRA_PCT_REVERSE = "pct_reverse"
         const val EXTRA_VOLUME = "volume"
         const val EXTRA_AUTO_FOLLOW = "auto_follow"
+        const val EXTRA_LOOP_MODE = "loop_mode"
+        const val EXTRA_TRACK_ID = "track_id"
+        const val EXTRA_AUTO_PLAY = "auto_play"
         const val EXTRA_CHIME = "chime"
+        const val EXTRA_FROM_NOTIF = "from_notif"
         const val EXTRA_STATE_JSON = "state_json"
         const val EXTRA_MUSIC_JSON = "music_json"
 
@@ -100,11 +100,12 @@ class TimerForegroundService : Service() {
     private var chimeEnabled: Boolean = true
 
     private var mediaPlayer: MediaPlayer? = null
+    private var loadedTrackId: String = ""
     private var musicPrepared: Boolean = false
     private var wantMusicPlaying: Boolean = false
     private var musicVolume: Int = 65
     private var musicAutoFollow: Boolean = true
-    private var musicName: String = ""
+    private var musicLoopMode: String = "single"
     private var completionAlertFiredForRun: Boolean = false
 
     private val tickRunnable = object : Runnable {
@@ -125,6 +126,7 @@ class TimerForegroundService : Service() {
         super.onCreate()
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannels()
+        MusicLibraryStore.migrateLegacyIfNeeded(this)
         loadPrefs()
     }
 
@@ -133,6 +135,7 @@ class TimerForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         loadPrefs()
         val action = intent?.action ?: return START_NOT_STICKY
+        val fromNotif = intent.getBooleanExtra(EXTRA_FROM_NOTIF, false)
 
         when (action) {
             ACTION_START -> {
@@ -150,11 +153,11 @@ class TimerForegroundService : Service() {
 
                 acquireWakeLock()
                 ensureForeground()
-                if (musicAutoFollow && hasMusicFile()) {
+                if (musicAutoFollow && MusicLibraryStore.getActiveTrack(this) != null) {
                     playMusicInternal()
                 }
                 startTicking()
-                broadcastTimerState(stopped = false)
+                if (fromNotif) broadcastTimerState(stopped = false)
             }
 
             ACTION_PAUSE -> {
@@ -180,7 +183,7 @@ class TimerForegroundService : Service() {
                     pauseMusicInternal()
                 }
                 ensureForeground()
-                broadcastTimerState(stopped = false)
+                if (fromNotif) broadcastTimerState(stopped = false)
             }
 
             ACTION_RESUME -> {
@@ -200,7 +203,7 @@ class TimerForegroundService : Service() {
 
                 acquireWakeLock()
                 ensureForeground()
-                if (musicAutoFollow && hasMusicFile()) {
+                if (musicAutoFollow && MusicLibraryStore.getActiveTrack(this) != null) {
                     playMusicInternal()
                 }
                 startTicking()
@@ -219,11 +222,30 @@ class TimerForegroundService : Service() {
 
                 acquireWakeLock()
                 ensureForeground()
-                if (musicAutoFollow && hasMusicFile()) {
+                if (musicAutoFollow && MusicLibraryStore.getActiveTrack(this) != null) {
                     playMusicInternal()
                 }
                 startTicking()
                 broadcastTimerState(stopped = false)
+            }
+
+            ACTION_CANCEL_TIMER -> {
+                // Hủy bộ đếm cũ im lặng khi người dùng đổi thời gian trong WebView
+                isTimerActive = false
+                currentRunning = false
+                currentCompleted = false
+                handler.removeCallbacks(tickRunnable)
+                releaseWakeLock()
+                notificationManager?.cancel(NOTIF_DONE_ID)
+                if (musicAutoFollow) {
+                    pauseMusicInternal()
+                }
+                if (currentMusicPlaying) {
+                    ensureForeground()
+                } else {
+                    stopServiceCleanly()
+                    return START_NOT_STICKY
+                }
             }
 
             ACTION_COMPLETE -> {
@@ -242,26 +264,55 @@ class TimerForegroundService : Service() {
 
             ACTION_SET_CHIME -> {
                 chimeEnabled = intent.getBooleanExtra(EXTRA_CHIME, chimeEnabled)
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                    .putBoolean(KEY_CHIME_ENABLED, chimeEnabled)
-                    .apply()
+                MusicLibraryStore.setChimeEnabled(this, chimeEnabled)
             }
 
             ACTION_MUSIC_RELOAD -> {
                 loadPrefs()
-                releaseMediaPlayer()
-                if (hasMusicFile()) {
-                    val autoStart = musicAutoFollow && isTimerActive && currentRunning
-                    wantMusicPlaying = autoStart
-                    prepareMediaPlayer()
-                    if (autoStart) ensureForeground()
+                val active = MusicLibraryStore.getActiveTrack(this)
+                if (active == null) {
+                    releaseMediaPlayer()
+                } else if (active.id != loadedTrackId) {
+                    val shouldKeepPlaying = currentMusicPlaying || (musicAutoFollow && isTimerActive && currentRunning)
+                    releaseMediaPlayer()
+                    wantMusicPlaying = shouldKeepPlaying
+                    prepareMediaPlayer(active)
+                    if (shouldKeepPlaying) ensureForeground()
                 }
                 broadcastMusicState()
                 if (isTimerActive || currentMusicPlaying) updateOngoingNotification()
             }
 
+            ACTION_MUSIC_SELECT -> {
+                val trackId = intent.getStringExtra(EXTRA_TRACK_ID) ?: ""
+                val autoPlay = intent.getBooleanExtra(EXTRA_AUTO_PLAY, true)
+                val tracks = MusicLibraryStore.loadTracks(this)
+                val chosen = tracks.firstOrNull { it.id == trackId }
+                if (chosen != null) {
+                    MusicLibraryStore.setActiveTrackId(this, chosen.id)
+                    if (chosen.id != loadedTrackId || mediaPlayer == null) {
+                        releaseMediaPlayer()
+                        wantMusicPlaying = autoPlay
+                        prepareMediaPlayer(chosen)
+                        if (autoPlay) {
+                            currentMusicPlaying = true
+                            ensureForeground()
+                        }
+                    } else if (autoPlay) {
+                        playMusicInternal()
+                        ensureForeground()
+                    }
+                }
+                broadcastMusicState()
+                if (isTimerActive || currentMusicPlaying) updateOngoingNotification()
+            }
+
+            ACTION_MUSIC_NEXT -> {
+                advanceToNextTrack(autoPlay = true)
+            }
+
             ACTION_MUSIC_PLAY -> {
-                if (hasMusicFile()) {
+                if (MusicLibraryStore.getActiveTrack(this) != null) {
                     playMusicInternal()
                     ensureForeground()
                 }
@@ -276,40 +327,50 @@ class TimerForegroundService : Service() {
                     updateOngoingNotification()
                 } else {
                     stopServiceCleanly()
+                    return START_NOT_STICKY
                 }
             }
 
-            ACTION_MUSIC_CLEAR -> {
-                pauseMusicInternal()
-                releaseMediaPlayer()
-                val f = File(filesDir, MUSIC_FILE_NAME)
-                if (f.exists()) f.delete()
-                musicName = ""
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                    .remove(KEY_MUSIC_NAME)
-                    .apply()
+            ACTION_MUSIC_DELETE -> {
+                val trackId = intent.getStringExtra(EXTRA_TRACK_ID) ?: ""
+                val wasPlaying = currentMusicPlaying
+                val (remainingTracks, wasActive) = MusicLibraryStore.deleteTrack(this, trackId)
+                if (wasActive || trackId == loadedTrackId) {
+                    releaseMediaPlayer()
+                    val nextTrack = remainingTracks.firstOrNull()
+                    if (wasPlaying && nextTrack != null) {
+                        wantMusicPlaying = true
+                        prepareMediaPlayer(nextTrack)
+                        currentMusicPlaying = true
+                    }
+                }
                 broadcastMusicState()
-                if (isTimerActive) {
+                if (isTimerActive || currentMusicPlaying) {
                     updateOngoingNotification()
                 } else {
                     stopServiceCleanly()
+                    return START_NOT_STICKY
                 }
             }
 
             ACTION_MUSIC_VOLUME -> {
                 musicVolume = intent.getIntExtra(EXTRA_VOLUME, musicVolume).coerceIn(0, 100)
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                    .putInt(KEY_MUSIC_VOLUME, musicVolume)
-                    .apply()
+                MusicLibraryStore.setVolume(this, musicVolume)
                 applyPlayerVolume()
                 broadcastMusicState()
             }
 
             ACTION_MUSIC_AUTO_FOLLOW -> {
                 musicAutoFollow = intent.getBooleanExtra(EXTRA_AUTO_FOLLOW, musicAutoFollow)
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                    .putBoolean(KEY_MUSIC_AUTO_FOLLOW, musicAutoFollow)
-                    .apply()
+                MusicLibraryStore.setAutoFollow(this, musicAutoFollow)
+                broadcastMusicState()
+            }
+
+            ACTION_MUSIC_LOOP_MODE -> {
+                val mode = intent.getStringExtra(EXTRA_LOOP_MODE) ?: "single"
+                musicLoopMode = if (mode == "all") "all" else "single"
+                MusicLibraryStore.setLoopMode(this, musicLoopMode)
+                applyLoopingBehavior()
                 broadcastMusicState()
             }
 
@@ -321,13 +382,37 @@ class TimerForegroundService : Service() {
                 releaseWakeLock()
                 pauseMusicInternal()
                 notificationManager?.cancel(NOTIF_DONE_ID)
-                broadcastTimerState(stopped = true)
+                if (fromNotif) {
+                    broadcastTimerState(stopped = true)
+                }
                 stopServiceCleanly()
                 return START_NOT_STICKY
             }
         }
 
         return START_STICKY
+    }
+
+    private fun advanceToNextTrack(autoPlay: Boolean) {
+        val tracks = MusicLibraryStore.loadTracks(this)
+        if (tracks.isEmpty()) {
+            releaseMediaPlayer()
+            broadcastMusicState()
+            return
+        }
+        val activeId = MusicLibraryStore.getActiveTrackId(this)
+        val idx = tracks.indexOfFirst { it.id == activeId }
+        val nextTrack = tracks[(if (idx >= 0) idx + 1 else 0) % tracks.size]
+        MusicLibraryStore.setActiveTrackId(this, nextTrack.id)
+        releaseMediaPlayer()
+        wantMusicPlaying = autoPlay
+        prepareMediaPlayer(nextTrack)
+        if (autoPlay) {
+            currentMusicPlaying = true
+            ensureForeground()
+        }
+        broadcastMusicState()
+        if (isTimerActive || currentMusicPlaying) updateOngoingNotification()
     }
 
     private fun finishTimerFromService() {
@@ -365,20 +450,25 @@ class TimerForegroundService : Service() {
     }
 
     private fun loadPrefs() {
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        musicName = prefs.getString(KEY_MUSIC_NAME, "") ?: ""
-        musicVolume = prefs.getInt(KEY_MUSIC_VOLUME, 65).coerceIn(0, 100)
-        musicAutoFollow = prefs.getBoolean(KEY_MUSIC_AUTO_FOLLOW, true)
-        chimeEnabled = prefs.getBoolean(KEY_CHIME_ENABLED, true)
+        musicVolume = MusicLibraryStore.getVolume(this)
+        musicAutoFollow = MusicLibraryStore.getAutoFollow(this)
+        musicLoopMode = MusicLibraryStore.getLoopMode(this)
+        chimeEnabled = MusicLibraryStore.getChimeEnabled(this)
     }
 
-    private fun hasMusicFile(): Boolean {
-        val f = File(filesDir, MUSIC_FILE_NAME)
-        return f.exists() && f.length() > 0L
+    private fun shouldLoopSingleTrack(): Boolean {
+        val count = MusicLibraryStore.loadTracks(this).size
+        return musicLoopMode == "single" || count <= 1
     }
 
-    private fun prepareMediaPlayer() {
-        val f = File(filesDir, MUSIC_FILE_NAME)
+    private fun applyLoopingBehavior() {
+        try {
+            mediaPlayer?.isLooping = shouldLoopSingleTrack()
+        } catch (_: Exception) {}
+    }
+
+    private fun prepareMediaPlayer(track: SavedTrack) {
+        val f = MusicLibraryStore.getTrackFile(this, track)
         if (!f.exists() || f.length() == 0L) return
         try {
             releaseMediaPlayer()
@@ -389,13 +479,14 @@ class TimerForegroundService : Service() {
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
-            mp.isLooping = true
+            mp.isLooping = shouldLoopSingleTrack()
             FileInputStream(f).use { fis ->
                 mp.setDataSource(fis.fd)
             }
             mp.setOnPreparedListener {
                 musicPrepared = true
                 applyPlayerVolume()
+                applyLoopingBehavior()
                 if (wantMusicPlaying) {
                     try {
                         it.start()
@@ -407,14 +498,21 @@ class TimerForegroundService : Service() {
                     if (isTimerActive || currentMusicPlaying) updateOngoingNotification()
                 }
             }
+            mp.setOnCompletionListener {
+                if (wantMusicPlaying && musicLoopMode == "all" && MusicLibraryStore.loadTracks(this).size > 1) {
+                    advanceToNextTrack(autoPlay = true)
+                }
+            }
             mp.setOnErrorListener { _, _, _ ->
                 musicPrepared = false
                 currentMusicPlaying = false
                 wantMusicPlaying = false
+                loadedTrackId = ""
                 broadcastMusicState()
                 true
             }
             mediaPlayer = mp
+            loadedTrackId = track.id
             musicPrepared = false
             mp.prepareAsync()
         } catch (_: Exception) {
@@ -425,10 +523,10 @@ class TimerForegroundService : Service() {
     }
 
     private fun playMusicInternal() {
-        if (!hasMusicFile()) return
+        val track = MusicLibraryStore.getActiveTrack(this) ?: return
         wantMusicPlaying = true
-        if (mediaPlayer == null) {
-            prepareMediaPlayer()
+        if (mediaPlayer == null || loadedTrackId != track.id) {
+            prepareMediaPlayer(track)
             currentMusicPlaying = true
             broadcastMusicState()
             return
@@ -436,12 +534,13 @@ class TimerForegroundService : Service() {
         if (musicPrepared) {
             try {
                 applyPlayerVolume()
+                applyLoopingBehavior()
                 if (mediaPlayer?.isPlaying == false) {
                     mediaPlayer?.start()
                 }
                 currentMusicPlaying = true
             } catch (_: Exception) {
-                prepareMediaPlayer()
+                prepareMediaPlayer(track)
             }
         }
         broadcastMusicState()
@@ -468,6 +567,7 @@ class TimerForegroundService : Service() {
     private fun releaseMediaPlayer() {
         musicPrepared = false
         currentMusicPlaying = false
+        loadedTrackId = ""
         try {
             mediaPlayer?.stop()
         } catch (_: Exception) {}
@@ -570,6 +670,7 @@ class TimerForegroundService : Service() {
 
         val pctStr = formatPercent(progress)
         val timeStr = formatTime(currentRemainingSec)
+        val activeTrackName = MusicLibraryStore.getActiveTrack(this)?.name ?: ""
 
         val builder = NotificationCompat.Builder(this, CHANNEL_TIMER_ID)
             .setSmallIcon(R.drawable.ic_stat_hourglass)
@@ -584,7 +685,7 @@ class TimerForegroundService : Service() {
         if (isTimerActive) {
             val statusSuffix = if (currentRunning) "" else " (Tạm dừng)"
             builder.setContentTitle("$displayTitleBase · $pctStr$statusSuffix")
-            val musicTail = if (currentMusicPlaying && musicName.isNotBlank()) " · ♫ $musicName" else ""
+            val musicTail = if (currentMusicPlaying && activeTrackName.isNotBlank()) " · ♫ $activeTrackName" else ""
             builder.setContentText("Còn lại $timeStr$musicTail")
             builder.setProgress(1000, (progress * 1000.0).toInt().coerceIn(0, 1000), false)
 
@@ -622,9 +723,8 @@ class TimerForegroundService : Service() {
                 servicePendingIntent(ACTION_STOP, 14)
             )
         } else {
-            // Chỉ còn phát nhạc nền
             builder.setContentTitle("Đang phát nhạc nền")
-            builder.setContentText(musicName.ifBlank { "Nhạc nền đồng hồ cát" })
+            builder.setContentText(activeTrackName.ifBlank { "Nhạc nền đồng hồ cát" })
             builder.addAction(
                 R.drawable.ic_notif_pause,
                 "Tạm dừng",
@@ -701,6 +801,7 @@ class TimerForegroundService : Service() {
     private fun servicePendingIntent(action: String, reqCode: Int): PendingIntent {
         val i = Intent(this, TimerForegroundService::class.java).apply {
             this.action = action
+            putExtra(EXTRA_FROM_NOTIF, true)
         }
         return PendingIntent.getService(
             this,
@@ -733,16 +834,10 @@ class TimerForegroundService : Service() {
     }
 
     private fun broadcastMusicState() {
-        val obj = JSONObject().apply {
-            put("hasFile", hasMusicFile())
-            put("name", musicName)
-            put("playing", currentMusicPlaying)
-            put("volume", musicVolume)
-            put("autoFollow", musicAutoFollow)
-        }
+        val json = MusicLibraryStore.buildStatusJson(this, currentMusicPlaying)
         val intent = Intent(ACTION_STATE_CHANGED).apply {
             setPackage(packageName)
-            putExtra(EXTRA_MUSIC_JSON, obj.toString())
+            putExtra(EXTRA_MUSIC_JSON, json)
         }
         sendBroadcast(intent)
     }
