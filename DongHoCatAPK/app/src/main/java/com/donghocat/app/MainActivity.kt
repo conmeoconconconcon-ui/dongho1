@@ -27,6 +27,7 @@ import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,10 +39,10 @@ class MainActivity : AppCompatActivity() {
     ) { _ -> }
 
     private val pickAudioLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            copyPickedAudioToInternal(uri)
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            copyPickedAudiosToInternal(uris)
         }
     }
 
@@ -55,10 +56,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             intent.getStringExtra(TimerForegroundService.EXTRA_MUSIC_JSON)?.let { jsonStr ->
-                val escaped = JSONObject.quote(jsonStr)
-                runOnUiThread {
-                    webView.evaluateJavascript("if (window.onNativeMusicChanged) window.onNativeMusicChanged($escaped);", null)
-                }
+                pushMusicStatusToWeb(jsonStr)
             }
         }
     }
@@ -66,6 +64,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        MusicLibraryStore.migrateLegacyIfNeeded(this)
 
         webView = WebView(this)
         setContentView(webView)
@@ -126,6 +125,13 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun pushMusicStatusToWeb(jsonStr: String) {
+        val escaped = JSONObject.quote(jsonStr)
+        runOnUiThread {
+            webView.evaluateJavascript("if (window.onNativeMusicChanged) window.onNativeMusicChanged($escaped);", null)
+        }
+    }
+
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -152,42 +158,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun copyPickedAudioToInternal(uri: Uri) {
-        val displayName = queryDisplayName(uri) ?: "Nhạc nền"
-        Toast.makeText(this, "Đang thêm nhạc: $displayName", Toast.LENGTH_SHORT).show()
+    private fun copyPickedAudiosToInternal(uris: List<Uri>) {
+        Toast.makeText(this, "Đang lưu ${uris.size} file nhạc...", Toast.LENGTH_SHORT).show()
 
         Thread {
-            try {
-                val destFile = File(filesDir, TimerForegroundService.MUSIC_FILE_NAME)
-                val tempFile = File(filesDir, TimerForegroundService.MUSIC_FILE_NAME + ".tmp")
-                contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var bytesRead: Int
-                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                            output.write(buffer, 0, bytesRead)
+            var addedCount = 0
+            var firstAddedId = ""
+            var lastAddedName = ""
+            val musicDir = MusicLibraryStore.getMusicDir(this)
+
+            for (uri in uris) {
+                try {
+                    val displayName = queryDisplayName(uri) ?: "Nhạc nền"
+                    val id = "trk_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().take(6)
+                    val fileName = "$id.audio"
+                    val tempFile = File(musicDir, "$fileName.tmp")
+                    val destFile = File(musicDir, fileName)
+
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(tempFile).use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            var bytesRead: Int
+                            while (input.read(buffer).also { bytesRead = it } != -1) {
+                                output.write(buffer, 0, bytesRead)
+                            }
+                            output.flush()
                         }
-                        output.flush()
+                    } ?: continue
+
+                    if (destFile.exists()) destFile.delete()
+                    if (!tempFile.renameTo(destFile)) {
+                        tempFile.copyTo(destFile, overwrite = true)
+                        tempFile.delete()
                     }
-                } ?: throw IllegalStateException("Cannot open audio stream")
 
-                if (destFile.exists()) destFile.delete()
-                tempFile.renameTo(destFile)
+                    MusicLibraryStore.addTrack(this, SavedTrack(id, displayName, fileName))
+                    if (firstAddedId.isEmpty()) firstAddedId = id
+                    lastAddedName = displayName
+                    addedCount++
+                } catch (_: Exception) {}
+            }
 
-                getSharedPreferences(TimerForegroundService.PREFS_NAME, MODE_PRIVATE).edit()
-                    .putString(TimerForegroundService.KEY_MUSIC_NAME, displayName)
-                    .apply()
-
-                runOnUiThread {
-                    val reload = Intent(this, TimerForegroundService::class.java).apply {
-                        action = TimerForegroundService.ACTION_MUSIC_RELOAD
-                    }
-                    sendServiceAction(reload, foreground = TimerForegroundService.isTimerActive)
-                    Toast.makeText(this, "Đã lưu nhạc nền: $displayName", Toast.LENGTH_SHORT).show()
+            if (addedCount > 0) {
+                if (MusicLibraryStore.getActiveTrackId(this).isBlank() || addedCount == 1) {
+                    MusicLibraryStore.setActiveTrackId(this, firstAddedId)
                 }
-            } catch (e: Exception) {
+                val statusJson = MusicLibraryStore.buildStatusJson(this, TimerForegroundService.currentMusicPlaying)
                 runOnUiThread {
-                    Toast.makeText(this, "Không đọc được file nhạc này", Toast.LENGTH_LONG).show()
+                    pushMusicStatusToWeb(statusJson)
+                    if (TimerForegroundService.isTimerActive || TimerForegroundService.currentMusicPlaying) {
+                        val reload = Intent(this, TimerForegroundService::class.java).apply {
+                            action = TimerForegroundService.ACTION_MUSIC_RELOAD
+                        }
+                        sendServiceAction(reload, foreground = true)
+                    }
+                    val msg = if (addedCount == 1) "Đã lưu nhạc: $lastAddedName" else "Đã lưu $addedCount bài nhạc"
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                runOnUiThread {
+                    Toast.makeText(this, "Không đọc được file nhạc đã chọn", Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
@@ -228,6 +258,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(TimerForegroundService.EXTRA_LABEL, label)
                     putExtra(TimerForegroundService.EXTRA_DEC_PLACES, decPlaces)
                     putExtra(TimerForegroundService.EXTRA_PCT_REVERSE, pctReverse)
+                    putExtra(TimerForegroundService.EXTRA_FROM_NOTIF, false)
                 }
                 sendServiceAction(intent, foreground = true)
             }
@@ -249,16 +280,20 @@ class MainActivity : AppCompatActivity() {
                     putExtra(TimerForegroundService.EXTRA_LABEL, label)
                     putExtra(TimerForegroundService.EXTRA_DEC_PLACES, decPlaces)
                     putExtra(TimerForegroundService.EXTRA_PCT_REVERSE, pctReverse)
+                    putExtra(TimerForegroundService.EXTRA_FROM_NOTIF, false)
                 }
                 sendServiceAction(intent, foreground = true)
             }
         }
 
         @JavascriptInterface
-        fun stopCountdown() {
+        fun cancelCountdown() {
             runOnUiThread {
+                if (!TimerForegroundService.isTimerActive && !TimerForegroundService.currentRunning && !TimerForegroundService.currentCompleted) {
+                    return@runOnUiThread
+                }
                 val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
-                    action = TimerForegroundService.ACTION_STOP
+                    action = TimerForegroundService.ACTION_CANCEL_TIMER
                 }
                 startService(intent)
             }
@@ -267,6 +302,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun completeCountdown(label: String) {
             runOnUiThread {
+                if (!TimerForegroundService.isTimerActive && !TimerForegroundService.currentRunning) {
+                    return@runOnUiThread
+                }
                 val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
                     action = TimerForegroundService.ACTION_COMPLETE
                     putExtra(TimerForegroundService.EXTRA_LABEL, label)
@@ -278,6 +316,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun updateMeta(label: String, decPlaces: Int, pctReverse: Boolean) {
             runOnUiThread {
+                if (!TimerForegroundService.isTimerActive && !TimerForegroundService.currentMusicPlaying) return@runOnUiThread
                 val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
                     action = TimerForegroundService.ACTION_UPDATE_META
                     putExtra(TimerForegroundService.EXTRA_LABEL, label)
@@ -290,15 +329,13 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setChimeEnabled(enabled: Boolean) {
-            runOnUiThread {
-                val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
-                    action = TimerForegroundService.ACTION_SET_CHIME
-                    putExtra(TimerForegroundService.EXTRA_CHIME, enabled)
-                }
-                getSharedPreferences(TimerForegroundService.PREFS_NAME, MODE_PRIVATE).edit()
-                    .putBoolean(TimerForegroundService.KEY_CHIME_ENABLED, enabled)
-                    .apply()
-                if (TimerForegroundService.isTimerActive || TimerForegroundService.currentMusicPlaying) {
+            MusicLibraryStore.setChimeEnabled(this@MainActivity, enabled)
+            if (TimerForegroundService.isTimerActive || TimerForegroundService.currentMusicPlaying) {
+                runOnUiThread {
+                    val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
+                        action = TimerForegroundService.ACTION_SET_CHIME
+                        putExtra(TimerForegroundService.EXTRA_CHIME, enabled)
+                    }
                     startService(intent)
                 }
             }
@@ -316,38 +353,53 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun clearMusicFile() {
+        fun selectMusicTrack(trackId: String, autoPlay: Boolean) {
             runOnUiThread {
-                val f = File(filesDir, TimerForegroundService.MUSIC_FILE_NAME)
-                if (f.exists()) f.delete()
-                getSharedPreferences(TimerForegroundService.PREFS_NAME, MODE_PRIVATE).edit()
-                    .remove(TimerForegroundService.KEY_MUSIC_NAME)
-                    .apply()
+                MusicLibraryStore.setActiveTrackId(this@MainActivity, trackId)
+                if (autoPlay || TimerForegroundService.isTimerActive || TimerForegroundService.currentMusicPlaying) {
+                    val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
+                        action = TimerForegroundService.ACTION_MUSIC_SELECT
+                        putExtra(TimerForegroundService.EXTRA_TRACK_ID, trackId)
+                        putExtra(TimerForegroundService.EXTRA_AUTO_PLAY, autoPlay)
+                    }
+                    sendServiceAction(intent, foreground = autoPlay || TimerForegroundService.isTimerActive)
+                } else {
+                    pushMusicStatusToWeb(MusicLibraryStore.buildStatusJson(this@MainActivity, false))
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun deleteMusicTrack(trackId: String) {
+            runOnUiThread {
                 if (TimerForegroundService.isTimerActive || TimerForegroundService.currentMusicPlaying) {
                     val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
-                        action = TimerForegroundService.ACTION_MUSIC_CLEAR
+                        action = TimerForegroundService.ACTION_MUSIC_DELETE
+                        putExtra(TimerForegroundService.EXTRA_TRACK_ID, trackId)
                     }
                     startService(intent)
                 } else {
-                    val obj = JSONObject().apply {
-                        put("hasFile", false)
-                        put("name", "")
-                        put("playing", false)
-                        put("volume", getSharedPreferences(TimerForegroundService.PREFS_NAME, MODE_PRIVATE).getInt(TimerForegroundService.KEY_MUSIC_VOLUME, 65))
-                        put("autoFollow", getSharedPreferences(TimerForegroundService.PREFS_NAME, MODE_PRIVATE).getBoolean(TimerForegroundService.KEY_MUSIC_AUTO_FOLLOW, true))
-                    }
-                    val escaped = JSONObject.quote(obj.toString())
-                    webView.evaluateJavascript("if (window.onNativeMusicChanged) window.onNativeMusicChanged($escaped);", null)
+                    MusicLibraryStore.deleteTrack(this@MainActivity, trackId)
+                    pushMusicStatusToWeb(MusicLibraryStore.buildStatusJson(this@MainActivity, false))
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun nextMusicTrack() {
+            runOnUiThread {
+                val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
+                    action = TimerForegroundService.ACTION_MUSIC_NEXT
+                }
+                sendServiceAction(intent, foreground = true)
             }
         }
 
         @JavascriptInterface
         fun setMusicPlaying(playing: Boolean) {
             runOnUiThread {
-                val f = File(filesDir, TimerForegroundService.MUSIC_FILE_NAME)
-                if (playing && (!f.exists() || f.length() == 0L)) {
-                    Toast.makeText(this@MainActivity, "Bạn chưa chọn file nhạc nền", Toast.LENGTH_SHORT).show()
+                if (playing && MusicLibraryStore.getActiveTrack(this@MainActivity) == null) {
+                    Toast.makeText(this@MainActivity, "Bạn chưa thêm file nhạc nền", Toast.LENGTH_SHORT).show()
                     return@runOnUiThread
                 }
                 val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
@@ -360,9 +412,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setMusicVolume(volume: Int) {
             val v = volume.coerceIn(0, 100)
-            getSharedPreferences(TimerForegroundService.PREFS_NAME, MODE_PRIVATE).edit()
-                .putInt(TimerForegroundService.KEY_MUSIC_VOLUME, v)
-                .apply()
+            MusicLibraryStore.setVolume(this@MainActivity, v)
             if (TimerForegroundService.isTimerActive || TimerForegroundService.currentMusicPlaying) {
                 runOnUiThread {
                     val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
@@ -376,14 +426,26 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setMusicAutoFollow(autoFollow: Boolean) {
-            getSharedPreferences(TimerForegroundService.PREFS_NAME, MODE_PRIVATE).edit()
-                .putBoolean(TimerForegroundService.KEY_MUSIC_AUTO_FOLLOW, autoFollow)
-                .apply()
+            MusicLibraryStore.setAutoFollow(this@MainActivity, autoFollow)
             if (TimerForegroundService.isTimerActive || TimerForegroundService.currentMusicPlaying) {
                 runOnUiThread {
                     val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
                         action = TimerForegroundService.ACTION_MUSIC_AUTO_FOLLOW
                         putExtra(TimerForegroundService.EXTRA_AUTO_FOLLOW, autoFollow)
+                    }
+                    startService(intent)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun setMusicLoopMode(mode: String) {
+            MusicLibraryStore.setLoopMode(this@MainActivity, mode)
+            if (TimerForegroundService.isTimerActive || TimerForegroundService.currentMusicPlaying) {
+                runOnUiThread {
+                    val intent = Intent(this@MainActivity, TimerForegroundService::class.java).apply {
+                        action = TimerForegroundService.ACTION_MUSIC_LOOP_MODE
+                        putExtra(TimerForegroundService.EXTRA_LOOP_MODE, mode)
                     }
                     startService(intent)
                 }
@@ -403,16 +465,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getMusicStatus(): String {
-            val prefs = getSharedPreferences(TimerForegroundService.PREFS_NAME, MODE_PRIVATE)
-            val f = File(filesDir, TimerForegroundService.MUSIC_FILE_NAME)
-            val obj = JSONObject().apply {
-                put("hasFile", f.exists() && f.length() > 0L)
-                put("name", prefs.getString(TimerForegroundService.KEY_MUSIC_NAME, "") ?: "")
-                put("playing", TimerForegroundService.currentMusicPlaying)
-                put("volume", prefs.getInt(TimerForegroundService.KEY_MUSIC_VOLUME, 65))
-                put("autoFollow", prefs.getBoolean(TimerForegroundService.KEY_MUSIC_AUTO_FOLLOW, true))
-            }
-            return obj.toString()
+            return MusicLibraryStore.buildStatusJson(this@MainActivity, TimerForegroundService.currentMusicPlaying)
         }
 
         @JavascriptInterface
