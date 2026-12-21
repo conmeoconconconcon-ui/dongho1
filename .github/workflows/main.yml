@@ -25,12 +25,30 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
           fi
 
-      - name: Ensure settings.gradle.kts exists
+      - name: Configure Google Maven Central mirror
         working-directory: DongHoCatAPK
         run: |
-          if [ ! -f settings.gradle.kts ]; then
-            printf 'pluginManagement {\n  repositories { google(); mavenCentral(); gradlePluginPortal() }\n}\ndependencyResolutionManagement {\n  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n  repositories { google(); mavenCentral() }\n}\nrootProject.name = "DongHoCat"\ninclude(":app")\n' > settings.gradle.kts
-          fi
+          cat <<'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "DongHoCat"
+          include(":app")
+          EOF
 
       - name: Set up Gradle 8.13
         uses: gradle/actions/setup-gradle@v5
